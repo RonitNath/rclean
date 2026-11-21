@@ -106,7 +106,13 @@ fn walk(
         let name = entry.file_name();
         let name = name.to_string_lossy();
 
-        if let Some(kind) = direct_action_kind(&name) {
+        // A bare `debug` is only Cargo output when it carries Cargo's
+        // fingerprint store; toolchains and libraries ship source dirs named
+        // `debug` (zig lib/std/debug, werkzeug/debug).
+        let kind = direct_action_kind(&name).filter(|kind| {
+            *kind != ActionKind::Debug || canonical.join(".fingerprint").is_dir()
+        });
+        if let Some(kind) = kind {
             actions.insert(Action {
                 kind,
                 path: canonical,
@@ -114,7 +120,7 @@ fn walk(
             continue;
         }
 
-        if name == ".git" {
+        if name == ".git" || name == ".jj" {
             continue;
         }
 
@@ -266,6 +272,21 @@ mod tests {
         let (actions, _) = discover_actions(&root);
 
         assert!(kinds_for(&actions, ActionKind::NodeModules).is_empty());
+    }
+
+    #[test]
+    fn source_dirs_named_debug_are_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        touch(&root.join("tool/zig/lib/std/debug/Dwarf.zig"));
+        touch(&root.join("out/debug/.fingerprint/x/hash"));
+
+        let (actions, _) = discover_actions(&root);
+
+        assert_eq!(
+            kinds_for(&actions, ActionKind::Debug),
+            vec![root.join("out/debug")]
+        );
     }
 
     #[test]
