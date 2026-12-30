@@ -101,6 +101,10 @@ pub fn remove_tree(root: &Path, progress: &Progress, cancel: &AtomicBool) -> Rem
                 // Queued before the children so it pops after them.
                 stack.push(Step::RemoveDirectory(directory.clone()));
 
+                // Go's module cache marks every directory read-only, and nothing inside a
+                // directory can be unlinked until it is writable again.
+                clear_readonly(&directory);
+
                 let entries = match fs::read_dir(&directory) {
                     Ok(entries) => entries,
                     Err(error) => {
@@ -288,6 +292,21 @@ mod tests {
         assert_eq!(outcome.bytes_removed, 4000);
         assert_eq!(outcome.files_removed, 2);
         assert_eq!(progress.done_bytes(), 4000);
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_directories_are_removed_with_their_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mod");
+        write_file(&root.join("pkg@v1/lib.go"), 10);
+        fs::set_permissions(root.join("pkg@v1"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let outcome = remove_tree(&root, &Progress::default(), &no_cancel());
+
+        assert_eq!(outcome.error_count, 0, "{:?}", outcome.errors);
         assert!(!root.exists());
     }
 

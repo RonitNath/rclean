@@ -54,7 +54,7 @@ fn main() {
         }
     }
     let home = Arc::new(home.unwrap_or_else(|| (*root).clone()));
-    actions.retain(|action| !options.skip.iter().any(|skip| action.path.starts_with(skip)));
+    actions.retain(|action| !is_skipped(&action.path, &options.skip));
     if options.dry_run {
         dry_run(&actions, &discovery_errors);
         return;
@@ -134,13 +134,15 @@ fn main() {
 const USAGE: &str = "rclean [--dry-run] [--caches] [--skip DIR]... [ROOT]
 
 Removes regenerable output under ROOT (default: the parent of the current directory): node_modules,
-Python environments, Next.js, Zig and Python caches, scratch directories, and cargo targets (through
-`cargo clean`, skipped while a build holds the target).
+Python environments, Next.js, Nx, Zig and Python caches, CMake build trees, Playwright results,
+scratch directories, and cargo targets (skipped while a build holds the target).
 
   -n, --dry-run   list what would be removed, with sizes, and remove nothing
-      --caches    also clear per-user browser and package caches (Chrome, Firefox, pnpm, uv, pip,
-                  bun, npm, cargo registry); their tools refill them on demand
-      --skip DIR  leave everything under DIR alone (repeatable)
+      --caches    also clear per-user browser and package caches (Chrome, Firefox, pnpm, yarn, uv,
+                  pip, bun, npm, cargo registry and git, Go modules, nix, cargo-xwin); their tools
+                  refill them on demand
+      --skip DIR  leave everything under DIR alone, and any project whose output DIR is
+                  (--skip proj/target keeps proj's cargo target); repeatable
   -h, --help      this text";
 
 #[derive(Default)]
@@ -174,6 +176,12 @@ impl Options {
         }
         Ok(options)
     }
+}
+
+/// A skip covers an action that sits inside it, and also one it sits inside: `--skip proj/target`
+/// must hold back the cargo action on `proj`, which is the thing that would remove `proj/target`.
+fn is_skipped(action: &std::path::Path, skips: &[PathBuf]) -> bool {
+    skips.iter().any(|skip| action.starts_with(skip) || skip.starts_with(action))
 }
 
 fn dry_run(actions: &[action::Action], discovery_errors: &[String]) {
@@ -263,7 +271,17 @@ fn worker_count() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::Options;
+    use super::{is_skipped, Options};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_skip_inside_an_action_holds_the_action_back() {
+        let skips = [PathBuf::from("/dev/proj/target")];
+        assert!(is_skipped(Path::new("/dev/proj"), &skips), "the cargo action on proj removes proj/target");
+        assert!(is_skipped(Path::new("/dev/proj/target/debug"), &skips));
+        assert!(!is_skipped(Path::new("/dev/proj/node_modules"), &skips));
+        assert!(!is_skipped(Path::new("/dev/proj-w-1"), &skips));
+    }
 
     fn parse(args: &[&str]) -> Result<Options, String> {
         Options::parse(args.iter().map(|arg| arg.to_string()))

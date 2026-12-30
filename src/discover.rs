@@ -19,7 +19,25 @@ fn direct_action_kind(name: &str) -> Option<ActionKind> {
 /// Output that tools write under names of the project's choosing, told apart by what is inside:
 /// a second Next.js build directory (`.next-billing`), a Python environment (`.venv-music`, `venv`),
 /// a cargo target directory under another name (`target-integration`).
-fn marked_action_kind(name: &str, directory: &Path) -> Option<ActionKind> {
+fn marked_action_kind(name: &str, directory: &Path, parent: &str) -> Option<ActionKind> {
+    // Nx keeps its task cache and project graph in `.nx/cache` and `.nx/workspace-data`; the rest of
+    // `.nx` can hold the committed `nxw.js` wrapper, so only those two go.
+    if parent == ".nx" && (name == "cache" || name == "workspace-data") {
+        return Some(ActionKind::Cache);
+    }
+    // A CMake build tree: `build*` or `cmake-build-*` holding CMakeCache.txt. One that also holds
+    // CMakeLists.txt is an in-source build, where the cache sits beside the source.
+    if (name.starts_with("build") || name.starts_with("cmake-build-"))
+        && directory.join("CMakeCache.txt").is_file()
+        && directory.join("CMakeFiles").is_dir()
+        && !directory.join("CMakeLists.txt").exists()
+    {
+        return Some(ActionKind::Cache);
+    }
+    // Playwright writes `.last-run.json` into its output directory on every run.
+    if name == "test-results" && directory.join(".last-run.json").is_file() {
+        return Some(ActionKind::Cache);
+    }
     if name.starts_with(".next-") && (directory.join("BUILD_ID").is_file() || directory.join("cache").is_dir() || directory.join("server").is_dir()) {
         return Some(ActionKind::Cache);
     }
@@ -50,7 +68,7 @@ fn holds_fingerprints(directory: &Path, depth: u8) -> bool {
 
 /// Per-user stores that their tools refill on demand: browser caches and package caches. Paths are
 /// relative to the home directory; only the ones that exist become actions.
-const USER_CACHES: [&str; 19] = [
+const USER_CACHES: [&str; 31] = [
     "Library/Caches/Google",
     "Library/Caches/Mozilla",
     "Library/Caches/Firefox",
@@ -58,18 +76,30 @@ const USER_CACHES: [&str; 19] = [
     "Library/Caches/pip",
     "Library/Caches/Homebrew",
     "Library/Caches/colima",
+    "Library/Caches/go-build",
     "Library/pnpm/store",
     ".local/share/pnpm/store",
     ".cache/uv",
     ".cache/pip",
+    ".cache/pnpm",
+    ".cache/yarn",
+    ".cache/node/corepack",
+    ".cache/node-gyp",
+    ".cache/prisma",
     ".cache/google-chrome",
     ".cache/chromium",
     ".cache/mozilla",
     ".cache/zig",
+    ".cache/go-build",
+    ".cache/cargo-xwin",
+    ".cache/nix",
+    "go/pkg/mod",
     ".npm/_cacache",
     ".bun/install/cache",
     ".cargo/registry/cache",
     ".cargo/registry/src",
+    ".cargo/git/checkouts",
+    ".cargo/git/db",
 ];
 
 pub fn user_cache_actions(home: &Path) -> Vec<Action> {
@@ -122,6 +152,7 @@ fn walk(
         }
     };
 
+    let parent_name = directory.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -178,7 +209,7 @@ fn walk(
         // `debug` (zig lib/std/debug, werkzeug/debug).
         let kind = direct_action_kind(&name)
             .filter(|kind| *kind != ActionKind::Debug || canonical.join(".fingerprint").is_dir())
-            .or_else(|| marked_action_kind(&name, &canonical));
+            .or_else(|| marked_action_kind(&name, &canonical, &parent_name));
         if let Some(kind) = kind {
             actions.insert(Action {
                 kind,
@@ -393,5 +424,44 @@ mod tests {
         assert!(found.contains(&(ActionKind::Cache, "rs/target-wasm".into())));
         assert!(!found.iter().any(|(_, p)| p == "rs/targets"));
         assert!(!found.iter().any(|(_, p)| p == "site/.next-notes" || p == "py/venv"), "{found:?}");
+    }
+
+    #[test]
+    fn finds_nx_cmake_and_playwright_output_only_by_their_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        touch(&root.join("mono/.nx/cache/123/out"));
+        touch(&root.join("mono/.nx/workspace-data/graph.json"));
+        touch(&root.join("mono/.nx/nxw.js"));
+        touch(&root.join("mono/docs/cache/kept.md"));
+        touch(&root.join("c/build/CMakeCache.txt"));
+        touch(&root.join("c/build/CMakeFiles/x.o"));
+        touch(&root.join("c/build-notes/readme.md"));
+        touch(&root.join("insource/build/CMakeCache.txt"));
+        touch(&root.join("insource/build/CMakeFiles/x.o"));
+        touch(&root.join("insource/build/CMakeLists.txt"));
+        touch(&root.join("gradle/build/libs/app.jar"));
+        touch(&root.join("e2e/test-results/.last-run.json"));
+        touch(&root.join("lab/test-results/run-7.csv"));
+        let (actions, errors) = discover_actions(&root);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut found: Vec<_> = actions.iter().map(|a| a.path.strip_prefix(&root).unwrap().to_string_lossy().into_owned()).collect();
+        found.sort();
+        assert_eq!(found, ["c/build", "e2e/test-results", "mono/.nx/cache", "mono/.nx/workspace-data"]);
+    }
+
+    #[test]
+    fn user_caches_cover_the_linux_stores() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        for dir in [".cache/pnpm", ".cache/nix", ".cache/cargo-xwin", "go/pkg/mod", ".cargo/git/db"] {
+            touch(&home.join(dir).join("x"));
+        }
+        touch(&home.join(".cache/ms-playwright/chromium/chrome"));
+        touch(&home.join(".local/share/Trash/files/kept"));
+        touch(&home.join("go/bin/tool"));
+        let mut found: Vec<_> = user_cache_actions(&home).iter().map(|a| a.path.strip_prefix(&home).unwrap().to_string_lossy().into_owned()).collect();
+        found.sort();
+        assert_eq!(found, [".cache/cargo-xwin", ".cache/nix", ".cache/pnpm", ".cargo/git/db", "go/pkg/mod"]);
     }
 }
