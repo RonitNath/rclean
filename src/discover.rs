@@ -10,8 +10,75 @@ fn direct_action_kind(name: &str) -> Option<ActionKind> {
         "node_modules" => Some(ActionKind::NodeModules),
         ".venv" => Some(ActionKind::PythonVenv),
         "scratch" | ".scratch" => Some(ActionKind::Scratch),
+        ".next" | ".turbo" | ".zig-cache" | "zig-out" | "__pycache__" | ".pytest_cache" | ".mypy_cache"
+        | ".ruff_cache" | ".parcel-cache" | ".svelte-kit" | ".vite" => Some(ActionKind::Cache),
         _ => None,
     }
+}
+
+/// Output that tools write under names of the project's choosing, told apart by what is inside:
+/// a second Next.js build directory (`.next-billing`), a Python environment (`.venv-music`, `venv`),
+/// a cargo target directory under another name (`target-integration`).
+fn marked_action_kind(name: &str, directory: &Path) -> Option<ActionKind> {
+    if name.starts_with(".next-") && (directory.join("BUILD_ID").is_file() || directory.join("cache").is_dir() || directory.join("server").is_dir()) {
+        return Some(ActionKind::Cache);
+    }
+    if (name == "venv" || name.starts_with(".venv-")) && directory.join("pyvenv.cfg").is_file() {
+        return Some(ActionKind::PythonVenv);
+    }
+    if name != "target" && directory.join(".rustc_info.json").is_file() && directory.join("CACHEDIR.TAG").is_file() {
+        return Some(ActionKind::Cache);
+    }
+    // `target-integration`, `target-wasm`: a cargo target under a `target` prefix, known by the
+    // fingerprint store of a profile directly inside it or inside a target triple.
+    if name.starts_with("target") && name != "target" && holds_fingerprints(directory, 2) {
+        return Some(ActionKind::Cache);
+    }
+    None
+}
+
+fn holds_fingerprints(directory: &Path, depth: u8) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && (path.join(".fingerprint").is_dir() || (depth > 1 && holds_fingerprints(&path, depth - 1)))
+    })
+}
+
+/// Per-user stores that their tools refill on demand: browser caches and package caches. Paths are
+/// relative to the home directory; only the ones that exist become actions.
+const USER_CACHES: [&str; 19] = [
+    "Library/Caches/Google",
+    "Library/Caches/Mozilla",
+    "Library/Caches/Firefox",
+    "Library/Caches/pnpm",
+    "Library/Caches/pip",
+    "Library/Caches/Homebrew",
+    "Library/Caches/colima",
+    "Library/pnpm/store",
+    ".local/share/pnpm/store",
+    ".cache/uv",
+    ".cache/pip",
+    ".cache/google-chrome",
+    ".cache/chromium",
+    ".cache/mozilla",
+    ".cache/zig",
+    ".npm/_cacache",
+    ".bun/install/cache",
+    ".cargo/registry/cache",
+    ".cargo/registry/src",
+];
+
+pub fn user_cache_actions(home: &Path) -> Vec<Action> {
+    USER_CACHES
+        .iter()
+        .filter_map(|relative| fs::canonicalize(home.join(relative)).ok())
+        .filter(|path| path.is_dir() && path.starts_with(home))
+        .map(|path| Action { kind: ActionKind::Cache, path })
+        .collect()
 }
 
 pub fn discover_actions(root: &Path) -> (Vec<Action>, Vec<String>) {
@@ -109,9 +176,9 @@ fn walk(
         // A bare `debug` is only Cargo output when it carries Cargo's
         // fingerprint store; toolchains and libraries ship source dirs named
         // `debug` (zig lib/std/debug, werkzeug/debug).
-        let kind = direct_action_kind(&name).filter(|kind| {
-            *kind != ActionKind::Debug || canonical.join(".fingerprint").is_dir()
-        });
+        let kind = direct_action_kind(&name)
+            .filter(|kind| *kind != ActionKind::Debug || canonical.join(".fingerprint").is_dir())
+            .or_else(|| marked_action_kind(&name, &canonical));
         if let Some(kind) = kind {
             actions.insert(Action {
                 kind,
@@ -299,5 +366,32 @@ mod tests {
         let (actions, _) = discover_actions(&root);
 
         assert!(actions.is_empty(), "unexpected actions: {actions:?}");
+    }
+
+    #[test]
+    fn finds_tool_output_by_name_and_by_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        touch(&root.join("site/.next/cache/a"));
+        touch(&root.join("site/.next-billing/BUILD_ID"));
+        touch(&root.join("site/.next-notes/readme.md"));
+        touch(&root.join("z/.zig-cache/o/x"));
+        touch(&root.join("py/.venv-music/pyvenv.cfg"));
+        touch(&root.join("py/venv/notes.txt"));
+        touch(&root.join("rs/target-integration/.rustc_info.json"));
+        touch(&root.join("rs/target-integration/CACHEDIR.TAG"));
+        touch(&root.join("rs/target-wasm/wasm32-unknown-unknown/release/.fingerprint/x/hash"));
+        touch(&root.join("rs/targets/notes.md"));
+        let (actions, errors) = discover_actions(&root);
+        assert!(errors.is_empty(), "{errors:?}");
+        let found: Vec<_> = actions.iter().map(|a| (a.kind, a.path.strip_prefix(&root).unwrap().to_string_lossy().into_owned())).collect();
+        assert!(found.contains(&(ActionKind::Cache, "site/.next".into())));
+        assert!(found.contains(&(ActionKind::Cache, "site/.next-billing".into())));
+        assert!(found.contains(&(ActionKind::Cache, "z/.zig-cache".into())));
+        assert!(found.contains(&(ActionKind::PythonVenv, "py/.venv-music".into())));
+        assert!(found.contains(&(ActionKind::Cache, "rs/target-integration".into())));
+        assert!(found.contains(&(ActionKind::Cache, "rs/target-wasm".into())));
+        assert!(!found.iter().any(|(_, p)| p == "rs/targets"));
+        assert!(!found.iter().any(|(_, p)| p == "site/.next-notes" || p == "py/venv"), "{found:?}");
     }
 }

@@ -9,6 +9,9 @@ pub enum ActionKind {
     NodeModules,
     PythonVenv,
     Scratch,
+    /// Regenerable tool output found by name or marker: `.next`, `.zig-cache`, a cargo target under
+    /// another name, a Python cache.
+    Cache,
 }
 
 impl ActionKind {
@@ -19,6 +22,7 @@ impl ActionKind {
             Self::NodeModules => "node_modules",
             Self::PythonVenv => ".venv",
             Self::Scratch => "scratch",
+            Self::Cache => "cache",
         }
     }
 }

@@ -22,7 +22,20 @@ const EXIT_CANCELLED: i32 = 130;
 
 fn main() {
     let run_started = Instant::now();
-    let root = match cleanup_root() {
+    let options = match Options::parse(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if options.help {
+        println!("{USAGE}");
+        return;
+    }
+    let root = match options.root.clone().map_or_else(cleanup_root, |path| {
+        fs::canonicalize(&path).map_err(|error| format!("Could not open {}: {error}", path.display()))
+    }) {
         Ok(root) => Arc::new(root),
         Err(error) => {
             eprintln!("{error}");
@@ -31,7 +44,21 @@ fn main() {
     };
 
     eprintln!("Scanning {}", format::display_path(&root));
-    let (actions, discovery_errors) = discover::discover_actions(&root);
+    let (mut actions, discovery_errors) = discover::discover_actions(&root);
+    // User caches live outside ROOT, so each action is checked against the tree it belongs to.
+    let home = std::env::var_os("HOME").map(PathBuf::from).and_then(|home| fs::canonicalize(home).ok());
+    if options.caches {
+        match &home {
+            Some(home) => actions.extend(discover::user_cache_actions(home)),
+            None => eprintln!("--caches: no home directory; skipped"),
+        }
+    }
+    let home = Arc::new(home.unwrap_or_else(|| (*root).clone()));
+    actions.retain(|action| !options.skip.iter().any(|skip| action.path.starts_with(skip)));
+    if options.dry_run {
+        dry_run(&actions, &discovery_errors);
+        return;
+    }
 
     let progress: Vec<Arc<Progress>> = actions
         .iter()
@@ -45,7 +72,7 @@ fn main() {
     for (index, action) in actions.iter().enumerate() {
         let action = action.clone();
         let sender = sender.clone();
-        let root = Arc::clone(&root);
+        let root = Arc::clone(if action.path.starts_with(root.as_path()) { &root } else { &home });
         let locks = Arc::clone(&locks);
         let cancel = Arc::clone(&cancel);
         let progress = Arc::clone(&progress[index]);
@@ -102,6 +129,72 @@ fn main() {
     if failures > 0 {
         std::process::exit(EXIT_FAILURE);
     }
+}
+
+const USAGE: &str = "rclean [--dry-run] [--caches] [--skip DIR]... [ROOT]
+
+Removes regenerable output under ROOT (default: the parent of the current directory): node_modules,
+Python environments, Next.js, Zig and Python caches, scratch directories, and cargo targets (through
+`cargo clean`, skipped while a build holds the target).
+
+  -n, --dry-run   list what would be removed, with sizes, and remove nothing
+      --caches    also clear per-user browser and package caches (Chrome, Firefox, pnpm, uv, pip,
+                  bun, npm, cargo registry); their tools refill them on demand
+      --skip DIR  leave everything under DIR alone (repeatable)
+  -h, --help      this text";
+
+#[derive(Default)]
+struct Options {
+    dry_run: bool,
+    caches: bool,
+    help: bool,
+    root: Option<PathBuf>,
+    skip: Vec<PathBuf>,
+}
+
+impl Options {
+    /// An argument that is not understood stops the run: a mistyped flag must never start a clean.
+    fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut options = Self::default();
+        let mut args = args;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "-n" | "--dry-run" => options.dry_run = true,
+                "--caches" => options.caches = true,
+                "-h" | "--help" => options.help = true,
+                "--skip" => {
+                    let dir = args.next().ok_or("--skip needs a directory")?;
+                    let dir = fs::canonicalize(&dir).map_err(|error| format!("--skip {dir}: {error}"))?;
+                    options.skip.push(dir);
+                }
+                flag if flag.starts_with('-') => return Err(format!("rclean does not know {flag}")),
+                _ if options.root.is_some() => return Err("rclean takes one ROOT".to_string()),
+                path => options.root = Some(PathBuf::from(path)),
+            }
+        }
+        Ok(options)
+    }
+}
+
+fn dry_run(actions: &[action::Action], discovery_errors: &[String]) {
+    let cancel = AtomicBool::new(false);
+    let mut rows: Vec<(u64, &action::Action)> = actions
+        .iter()
+        .map(|action| {
+            let path = if action.kind == action::ActionKind::Cargo { action.path.join("target") } else { action.path.clone() };
+            (if path.is_dir() { remove::measure_tree(&path, &cancel) } else { 0 }, action)
+        })
+        .filter(|(bytes, _)| *bytes > 0)
+        .collect();
+    rows.sort_by(|left, right| right.0.cmp(&left.0));
+    for (bytes, action) in &rows {
+        println!("{:>10}  {:<12} {}", human_size(*bytes), action.kind.label(), format::display_path(&action.path));
+    }
+    for error in discovery_errors {
+        eprintln!("[discovery error] {error}");
+    }
+    let total: u64 = rows.iter().map(|(bytes, _)| *bytes).sum();
+    println!("Dry run: {} in {} of {} places; nothing removed", human_size(total), rows.len(), actions.len());
 }
 
 fn report_summary(
@@ -166,4 +259,23 @@ fn worker_count() -> usize {
     std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Options;
+
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        Options::parse(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn an_unknown_flag_never_starts_a_clean() {
+        assert!(parse(&["--version"]).is_err());
+        assert!(parse(&["--dryrun"]).is_err());
+        assert!(parse(&["a", "b"]).is_err());
+        assert!(parse(&["--help"]).unwrap().help);
+        let options = parse(&["-n", "/tmp"]).unwrap();
+        assert!(options.dry_run && options.root.is_some());
+    }
 }
