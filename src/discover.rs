@@ -55,6 +55,14 @@ fn marked_action_kind(name: &str, directory: &Path, parent: &str) -> Option<Acti
     None
 }
 
+/// A `Cargo.toml` that declares a package or a workspace. A stray or empty one is not a project, and
+/// must not make every project below it look like a member that some outer target already covers.
+fn has_cargo_manifest(directory: &Path) -> bool {
+    fs::read_to_string(directory.join("Cargo.toml")).is_ok_and(|manifest| {
+        manifest.lines().map(str::trim_start).any(|line| line.starts_with("[package]") || line.starts_with("[workspace"))
+    })
+}
+
 fn holds_fingerprints(directory: &Path, depth: u8) -> bool {
     let Ok(entries) = fs::read_dir(directory) else {
         return false;
@@ -115,7 +123,7 @@ pub fn discover_actions(root: &Path) -> (Vec<Action>, Vec<String>) {
     let mut actions = HashSet::new();
     let mut visited = HashSet::from([root.to_path_buf()]);
     let mut errors = Vec::new();
-    let root_is_cargo = root.join("Cargo.toml").is_file();
+    let root_is_cargo = has_cargo_manifest(root);
     if root_is_cargo {
         actions.insert(Action {
             kind: ActionKind::Cargo,
@@ -257,7 +265,7 @@ fn walk(
 
         // Workspace members share the workspace-level target directory, so one
         // action at the outermost manifest covers everything below.
-        let has_manifest = canonical.join("Cargo.toml").is_file();
+        let has_manifest = has_cargo_manifest(&canonical);
         if has_manifest && !inside_cargo {
             actions.insert(Action {
                 kind: ActionKind::Cargo,
@@ -282,7 +290,21 @@ mod tests {
 
     fn touch(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, b"x").unwrap();
+        let body: &[u8] = if path.ends_with("Cargo.toml") { b"[package]\nname = \"x\"\n" } else { b"x" };
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn a_stray_cargo_toml_does_not_hide_the_projects_below_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::write(root.join("Cargo.toml"), b"# notes\n").unwrap();
+        touch(&root.join("rs/Cargo.toml"));
+        touch(&root.join("rs/target/debug/app"));
+
+        let (actions, _) = discover_actions(&root);
+
+        assert_eq!(kinds_for(&actions, ActionKind::Cargo), vec![root.join("rs")]);
     }
 
     fn kinds_for(actions: &[Action], kind: ActionKind) -> Vec<PathBuf> {
